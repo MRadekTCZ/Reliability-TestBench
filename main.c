@@ -20,7 +20,7 @@
 #define Rs 0.06f
 #define CableR 0.07f
 #define OnebyLs 2325.581f
-float Rdson_base = 100.0f; //mOhm //+ measured offset (cables)
+float Rdson_base = 103.4f; //mOhm //+ measured offset (cables)
 float Rdson_real = 0.1f;
 #endif
 #ifdef GCMX020A
