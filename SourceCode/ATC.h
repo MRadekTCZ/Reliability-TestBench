@@ -93,7 +93,11 @@ typedef struct {
 } PI_Controller;
 
 float LossCalc_precise(const GateDriveParams *g, float v, float Im, float fsw);
+/* For GCMX080A: fixed 15/0 V, 20 Ohm switching LUT; 15 V Rdson LUT.
+ * g is retained for compatibility; the GCMX080A LUT uses absolute values.
+ */
 float LossCalc_linear(const GateDriveParams *g, float v, float Im, float fsw, float T);
+/* Dimensionless Rdson(T) / Rdson(25 degC) for GCMX080A. */
 float RdsonTempMultiplier(float T);
 void GateDriveParams_init(GateDriveParams *g);
 float Tj_estimation(void);

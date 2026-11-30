@@ -15,8 +15,111 @@ float LossCalc_precise(const GateDriveParams *g, float v, float Im, float fsw){
     return Ptotal;
 }
 
+/* ============================================================
+ * GCMX080A120B2T1P loss lookup tables
+ * Switching: Udc = 260 V, Ug = 15/0 V, Rg_on = Rg_off = 20 Ohm.
+ * Conduction: Ug_on = 15 V.
+ * ============================================================ */
+#ifdef GCMX080A
+#define ATC_UDC_REF         260.0f
+#define ATC_SW_LUT_SIZE     9
+#define ATC_RDSON_LUT_SIZE  7
+
+/* Drain current [A] */
+static const float Id_LUT[ATC_SW_LUT_SIZE] =
+{
+    0.0f, 5.0f, 10.0f, 15.0f, 20.0f,
+    25.0f, 30.0f, 35.0f, 40.0f
+};
+
+/* Switching energies [mJ] */
+static const float Eon_LUT[ATC_SW_LUT_SIZE] =
+{
+    0.000f, 0.070f, 0.180f, 0.350f, 0.590f,
+    0.920f, 1.380f, 2.055f, 3.240f
+};
+
+static const float Eoff_LUT[ATC_SW_LUT_SIZE] =
+{
+    0.000f, 0.020f, 0.060f, 0.115f, 0.185f,
+    0.265f, 0.357f, 0.461f, 0.575f
+};
+
+/* Junction temperature [degC] */
+static const float Tj_LUT[ATC_RDSON_LUT_SIZE] =
+{
+    25.0f, 50.0f, 75.0f, 100.0f, 125.0f, 150.0f, 175.0f
+};
+
+/* On-state resistance [mOhm]; 150 and 175 degC extrapolated. */
+static const float Rdson_LUT[ATC_RDSON_LUT_SIZE] =
+{
+    104.1f, 104.3f, 114.2f, 121.9f, 140.1f, 158.3f, 176.5f
+};
+
+/* Linear interpolation with endpoint clamping, as in the simulation. */
+static float LinearInterpolation(float x,
+                                 const float *xLUT,
+                                 const float *yLUT,
+                                 int size)
+{
+    int i;
+    float k;
+
+    if (x <= xLUT[0])
+    {
+        return yLUT[0];
+    }
+
+    if (x >= xLUT[size - 1])
+    {
+        return yLUT[size - 1];
+    }
+
+    for (i = 0; i < size - 1; i++)
+    {
+        if (x <= xLUT[i + 1])
+        {
+            k = (x - xLUT[i]) / (xLUT[i + 1] - xLUT[i]);
+            return yLUT[i] + k * (yLUT[i + 1] - yLUT[i]);
+        }
+    }
+
+    return yLUT[size - 1];
+}
+
+/* Return absolute on-state resistance [Ohm] at Ug_on = 15 V. */
+static float RdsonLookup(float T)
+{
+    return LinearInterpolation(T, Tj_LUT, Rdson_LUT,
+                               ATC_RDSON_LUT_SIZE) * 0.001f;
+}
+
+/* Return turn-on energy [J]. */
+static float EonLookup(float Id, float V)
+{
+    float Eon = LinearInterpolation(fabsf(Id), Id_LUT, Eon_LUT,
+                                    ATC_SW_LUT_SIZE);
+    return Eon * (V / ATC_UDC_REF) * 0.001f;
+}
+
+/* Return turn-off energy [J]. */
+static float EoffLookup(float Id, float V)
+{
+    float Eoff = LinearInterpolation(fabsf(Id), Id_LUT, Eoff_LUT,
+                                     ATC_SW_LUT_SIZE);
+    return Eoff * (V / ATC_UDC_REF) * 0.001f;
+}
+#endif
+
+/* Dimensionless resistance multiplier relative to 25 degC.
+ * Kept for compatibility with existing callers.
+ */
 float RdsonTempMultiplier(float T)
 {
+#ifdef GCMX080A
+    return RdsonLookup(T) / (Rdson_LUT[0] * 0.001f);
+#else
     float k;
 
     if (T <= 25.0f)
@@ -33,9 +136,30 @@ float RdsonTempMultiplier(float T)
     }
 
     return k;
+#endif
 }
 
-float LossCalc_linear(const GateDriveParams *g, float v, float Im, float fsw, float T){
+/* Average loss per MOSFET [W], Im is the phase current amplitude [A]. */
+float LossCalc_linear(const GateDriveParams *g, float v, float Im,
+                      float fsw, float T)
+{
+#ifdef GCMX080A
+    float Pcond, Eon, Eoff, Psw;
+    float idc = fabsf(Im) * TWO_BY_PI; 
+    float Ron_T = RdsonLookup(T);
+
+    /* Fixed gate settings of the supplied tables; retain g for API compatibility.
+     * Do not apply g->Ron or gate voltage/resistance scaling to these tables.
+     */
+    (void)g;
+
+    Pcond = Ron_T * fabsf(Im) * fabsf(Im) / 4.0f;
+    Eon = EonLookup(idc, v);
+    Eoff = EoffLookup(idc, v);
+    Psw = fsw * (Eon + Eoff);
+
+    return Pcond + Psw;
+#else
     float Pcond, Eon, Eoff, Psw, Ptotal;
     float idc = fabsf(Im) * TWO_BY_PI;
     float Ron_T =  g->Ron * RdsonTempMultiplier(T);
@@ -43,14 +167,12 @@ float LossCalc_linear(const GateDriveParams *g, float v, float Im, float fsw, fl
     #ifdef GCMX020A
     Eon = (0.01375f + 0.00158333f * g->Rg_on)*idc*v/600.0f/1000.0f;//    2; // *2 - just for test
     #endif
-    #ifdef GCMX080A
-    Eon = (0.00623f + 0.11f * g->Rg_on)*idc/10.0f*v/600.0f/1000.0f;//    2; // *2 - just for test
-    #endif
     Eoff = 0.0f;
     Psw = fsw*(Eon+Eoff);
     //Ptotal = (Pcond+Psw*SPWMdutyfactor);
     Ptotal = (Pcond+Psw);
     return Ptotal;
+#endif
 }
 
 
@@ -292,7 +414,7 @@ float DeadTimeVoltageCompensation(unsigned int fsw_Hz, unsigned int deadtime, fl
     float fsw_kHz = (float)fsw_Hz / 1000.0f;   // Hz → kHz
     float deadtime_ns = (float)deadtime;       // already in ns
     float C = 0.000001; // Ns and kHz scale
-    float voltage_compensation = deadtime_ns * C * fsw_kHz * Udc * 2;
+    float voltage_compensation = deadtime_ns * C * fsw_kHz * Udc * 2; //*2 for SVPWM, *1 for SPWM
 
     return voltage_compensation;
 }
